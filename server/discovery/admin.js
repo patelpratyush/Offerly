@@ -96,6 +96,7 @@ try {
         await findCommonCrawlBoards(store, {
           maxNew: max ? Number(max) : 1000,
           crawl: crawl || "",
+          log: (line) => console.error(line),
         }),
       ),
     );

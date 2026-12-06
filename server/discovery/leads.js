@@ -274,7 +274,7 @@ const CC_INDEX = "https://index.commoncrawl.org";
 async function ccGet(fetcher, url, tries = 4) {
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetcher(url);
+      const res = await fetcher(url, { signal: AbortSignal.timeout(120_000) });
       if (res.ok) return await res.text();
       if (res.status === 404) return "";
     } catch {
@@ -297,6 +297,7 @@ export async function findCommonCrawlBoards(
     crawl = "",
     hosts = Object.keys(HOSTS),
     maxNew = 1000,
+    log = () => {},
   } = {},
 ) {
   const id =
@@ -325,8 +326,10 @@ export async function findCommonCrawlBoards(
             if (!boards.has(key)) boards.set(key, { ...b, name: b.boardId });
           }
         }
+      log(`${host}: ${boards.size} boards so far`);
     } catch {
       failed.push(host);
+      log(`${host}: index unavailable, skipped`);
     }
   }
   const started = await startBoards(store, [...boards.values()], maxNew);
