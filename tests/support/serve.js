@@ -21,7 +21,15 @@ const children = [
   spawn(process.execPath, ["server/index.js"], { env, stdio: "inherit" }),
   spawn(
     process.execPath,
-    ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", process.env.E2E_WEB_PORT || "4173"],
+    [
+      "node_modules/vite/bin/vite.js",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      process.env.E2E_WEB_PORT || "4173",
+      // Vite 8.4 refuses to start while a previous shard's server is still exiting.
+      "--bypass-lock",
+    ],
     { env, stdio: "inherit" },
   ),
 ];
