@@ -221,12 +221,25 @@ export async function collectSimplifyBoards(
       boards.set(key, entry);
     }
   }
+  const started = await startBoards(
+    store,
+    [...boards.values()].sort((x, y) => y.hits - x.hits),
+    maxNew,
+  );
+  return { matched, boards: boards.size, ...started };
+}
+
+/**
+ * Create and enable a source for each board not already known, in order, up
+ * to maxNew. These are the providers' public posting APIs.
+ */
+async function startBoards(store, boards, maxNew) {
   let created = 0,
     existing = 0;
-  for (const b of [...boards.values()].sort((x, y) => y.hits - x.hits)) {
+  for (const b of boards) {
     const known = await store.db
       .prepare(
-        "SELECT id FROM discovery_sources WHERE platform=? AND board_id=?",
+        "SELECT id FROM discovery_sources WHERE platform=? AND lower(board_id)=lower(?)",
       )
       .get(b.platform, b.boardId);
     if (known) {
@@ -252,7 +265,72 @@ export async function collectSimplifyBoards(
       .run(b.platform, b.boardId);
     created++;
   }
-  return { matched, boards: boards.size, created, existing };
+  return { created, existing };
+}
+
+// Common Crawl's public URL index lists job-board pages it has seen, so boards
+// can be found without anyone's curated list. Its index servers are often busy.
+const CC_INDEX = "https://index.commoncrawl.org";
+async function ccGet(fetcher, url, tries = 4) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetcher(url);
+      if (res.ok) return await res.text();
+      if (res.status === 404) return "";
+    } catch {
+      // network error: retry
+    }
+    await new Promise((r) => setTimeout(r, 2000 * (i + 1)));
+  }
+  throw new Error(`Common Crawl index unavailable: ${url}`);
+}
+
+/**
+ * Find job boards in the latest Common Crawl index and start collecting the
+ * new ones (named by board until the provider says otherwise). One failing
+ * host is reported and the others still run.
+ */
+export async function findCommonCrawlBoards(
+  store,
+  {
+    fetcher = fetch,
+    crawl = "",
+    hosts = Object.keys(HOSTS),
+    maxNew = 1000,
+  } = {},
+) {
+  const id =
+    crawl ||
+    JSON.parse(await ccGet(fetcher, `${CC_INDEX}/collinfo.json`))[0].id;
+  const boards = new Map();
+  const failed = [];
+  for (const host of hosts) {
+    const base = `${CC_INDEX}/${id}-index?url=${host}/*&output=json&fl=url`;
+    try {
+      const pages =
+        JSON.parse((await ccGet(fetcher, `${base}&showNumPages=true`)) || "{}")
+          .pages || 0;
+      for (let page = 0; page < pages; page++)
+        for (const line of (await ccGet(fetcher, `${base}&page=${page}`)).split(
+          "\n",
+        )) {
+          let url;
+          try {
+            url = JSON.parse(line).url;
+          } catch {
+            continue;
+          }
+          for (const b of detectBoards(url)) {
+            const key = `${b.platform}:${b.boardId.toLowerCase()}`;
+            if (!boards.has(key)) boards.set(key, { ...b, name: b.boardId });
+          }
+        }
+    } catch {
+      failed.push(host);
+    }
+  }
+  const started = await startBoards(store, [...boards.values()], maxNew);
+  return { crawl: id, boards: boards.size, ...started, failedHosts: failed };
 }
 
 /**

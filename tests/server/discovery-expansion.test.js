@@ -624,3 +624,147 @@ test("collect-simplify starts boards matching approved users' target roles", asy
   );
   assert.equal(fetched, 2); // two default lists, fetched once
 });
+
+test("Common Crawl finder starts new boards once, retrying a busy index", async (t) => {
+  const store = await createStore(":memory:");
+  t.after(() => store.db.close());
+  await initializeDiscovery(store);
+  const { findCommonCrawlBoards } =
+    await import("../../server/discovery/leads.js");
+  const busy = new Set();
+  const fetcher = async (url) => {
+    const text = (body, status = 200) => ({
+      ok: status < 300,
+      status,
+      text: async () => body,
+    });
+    if (url.endsWith("collinfo.json"))
+      return text(JSON.stringify([{ id: "CC-TEST" }]));
+    const u = new URL(url);
+    assert.match(u.pathname, /^\/CC-TEST-index$/);
+    const host = u.searchParams.get("url");
+    if (host === "jobs.ashbyhq.com/*") return text("", 503); // stays down
+    if (u.searchParams.get("showNumPages")) {
+      if (!busy.has(host)) {
+        busy.add(host);
+        return text("<html>502</html>", 502); // first try busy
+      }
+      return text(
+        JSON.stringify({ pages: host.startsWith("jobs.lever.co") ? 1 : 0 }),
+      );
+    }
+    return text(
+      [
+        '{"url": "https://jobs.lever.co/acme/1?utm=x"}',
+        '{"url": "https://jobs.lever.co/ACME/2"}',
+        '{"url": "https://jobs.lever.co/globex/3"}',
+        "not json",
+      ].join("\n"),
+    );
+  };
+  t.mock.method(globalThis, "setTimeout", (fn) => (fn(), 0));
+  const first = await findCommonCrawlBoards(store, {
+    fetcher,
+    hosts: ["jobs.lever.co", "jobs.ashbyhq.com"],
+  });
+  assert.deepEqual(first, {
+    crawl: "CC-TEST",
+    boards: 2,
+    created: 2,
+    existing: 0,
+    failedHosts: ["jobs.ashbyhq.com"],
+  });
+  const again = await findCommonCrawlBoards(store, {
+    fetcher,
+    hosts: ["jobs.lever.co"],
+  });
+  assert.equal(again.created, 0);
+  assert.equal(again.existing, 2);
+  const rows = await store.db
+    .prepare("SELECT board_id,enabled FROM discovery_sources ORDER BY board_id")
+    .all();
+  assert.deepEqual(
+    rows.map((r) => [r.board_id, r.enabled]),
+    [
+      ["acme", 1],
+      ["globex", 1],
+    ],
+  );
+});
+
+test("collection stores only wanted roles and purges long-closed jobs", async (t) => {
+  const store = await createStore(":memory:");
+  t.after(() => store.db.close());
+  await initializeDiscovery(store);
+  const { upsertCompany, upsertSource, setSourcePolicy } =
+    await import("../../server/discovery/registry.js");
+  const { ingestSource, purgeClosedJobs } =
+    await import("../../server/discovery/ingest.js");
+  await store.db
+    .prepare("INSERT INTO users VALUES(?,?,?,?,?,?)")
+    .run("u", "u@example.test", "hash", "u", "UTC", "[]");
+  await store.db
+    .prepare(
+      "INSERT INTO discovery_profiles(user_id,facts,approved_at,updated_at) VALUES(?,?,?,?)",
+    )
+    .run(
+      "u",
+      JSON.stringify({ targetRoles: ["Engineer"] }),
+      "2026-12-01T00:00:00Z",
+      "2026-12-01T00:00:00Z",
+    );
+  const companyId = await upsertCompany(store, {
+    name: "Acme",
+    domain: "acme.test",
+  });
+  const sourceId = await upsertSource(store, {
+    companyId,
+    platform: "smartrecruiters",
+    boardId: "Acme",
+  });
+  await setSourcePolicy(store, sourceId, {
+    permission: "confirmed",
+    enabled: true,
+  });
+  const env = { DISCOVERY_COLLECTION_ENABLED: "true" };
+  const designer = { ...srJob(3), name: "Product Designer" };
+  const board = (jobs) => async () =>
+    respond({ totalFound: jobs.length, content: jobs });
+  const out = await ingestSource(store, sourceId, {
+    fetcher: board([srJob(1), srJob(2), designer]),
+    limiter: noWait,
+    env,
+  });
+  assert.equal(out.listings, 3);
+  assert.equal(out.stored, 2);
+  const titles = async (status) =>
+    (
+      await store.db
+        .prepare(
+          "SELECT title FROM discovery_jobs WHERE status=? ORDER BY title",
+        )
+        .all(status)
+    ).map((r) => r.title);
+  assert.ok((await titles("listed")).every((x) => /Engineer/.test(x)));
+  // Job 2 closes; job 1 closes but a user saved it, so it is kept.
+  await ingestSource(store, sourceId, {
+    fetcher: board([designer, srJob(4)]),
+    limiter: noWait,
+    env,
+    force: true,
+    acceptDrop: true,
+  });
+  const saved = await store.db
+    .prepare("SELECT id FROM discovery_jobs WHERE title=?")
+    .get(srJob(1).name);
+  await store.db
+    .prepare(
+      "INSERT INTO discovery_user_jobs(user_id,job_id,saved_at) VALUES(?,?,?)",
+    )
+    .run("u", saved.id, "2026-12-01T00:00:00Z");
+  assert.equal((await titles("not_listed")).length, 2);
+  assert.deepEqual(await purgeClosedJobs(store), { purged: 0 }, "too recent");
+  const later = Date.now() + 31 * 864e5;
+  assert.deepEqual(await purgeClosedJobs(store, { now: later }), { purged: 1 });
+  assert.deepEqual(await titles("not_listed"), [srJob(1).name]);
+});

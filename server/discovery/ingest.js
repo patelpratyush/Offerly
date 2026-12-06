@@ -9,6 +9,7 @@ import {
   fetchPostingDescription,
   createRateLimiter,
 } from "./connectors.js";
+import { profileKeywords } from "./leads.js";
 import {
   contentHash,
   groupKey,
@@ -380,8 +381,16 @@ export async function ingestSource(store, sourceId, options = {}) {
     );
     return { outcome: "rejected", reason: "suspicious_drop" };
   }
+  // Store only roles some approved user is looking for; the rest are dropped
+  // unread, so storage follows demand. shortcut: title keyword match only.
+  const keywords = await profileKeywords(store);
+  const wanted = keywords.length
+    ? result.listings.filter((l) =>
+        keywords.some((k) => l.title.toLowerCase().includes(k)),
+      )
+    : result.listings;
   await store.atomic(async () => {
-    await applyListings(store, source, result.listings, now, snapshotKeep(env));
+    await applyListings(store, source, wanted, now, snapshotKeep(env));
     await store.db
       .prepare(
         "UPDATE discovery_sources SET health='healthy',consecutive_failures=0,last_error_code='',last_success_at=?,last_attempt_at=?,next_fetch_at=?,listed_count=? WHERE id=?",
@@ -406,6 +415,7 @@ export async function ingestSource(store, sourceId, options = {}) {
   return {
     outcome: "success",
     listings: result.listings.length,
+    stored: wanted.length,
     skippedInvalid: result.invalid,
   };
 }
@@ -467,4 +477,21 @@ export async function fillMissingDescriptions(
     filled++;
   }
   return { candidates: rows.length, filled };
+}
+
+/**
+ * Delete jobs closed for `days` that no user saved, dismissed or was alerted
+ * about. Listings and snapshots go with them.
+ */
+export async function purgeClosedJobs(
+  store,
+  { now = Date.now(), days = 30, batch = 500 } = {},
+) {
+  const cutoff = new Date(now - days * 864e5).toISOString();
+  const result = await store.db
+    .prepare(
+      "DELETE FROM discovery_jobs WHERE id IN (SELECT j.id FROM discovery_jobs j WHERE j.status='not_listed' AND j.last_changed_at<? AND NOT EXISTS (SELECT 1 FROM discovery_user_jobs u WHERE u.job_id=j.id) AND NOT EXISTS (SELECT 1 FROM discovery_notifications n WHERE n.job_id=j.id) LIMIT ?)",
+    )
+    .run(cutoff, batch);
+  return { purged: Number(result.changes || 0) };
 }

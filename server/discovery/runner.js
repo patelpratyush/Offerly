@@ -10,6 +10,7 @@ import {
   collectionEnabled,
   ingestDue,
   fillMissingDescriptions,
+  purgeClosedJobs,
   pruneSnapshots,
   snapshotKeep,
 } from "./ingest.js";
@@ -149,6 +150,7 @@ export async function processDiscovery(
       deadline,
     });
     out.snapshots = await pruneSnapshots(store, { keep: snapshotKeep(env) });
+    out.closed = await purgeClosedJobs(store, { now });
   }
   if (alerts)
     out.alerts = await processAlertBatch(store, { now, maxUsers, deadline });

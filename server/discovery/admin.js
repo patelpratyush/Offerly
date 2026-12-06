@@ -10,6 +10,8 @@
 //   node server/discovery/admin.js import-simplify  (board leads from Simplify's public lists)
 //   node server/discovery/admin.js collect-simplify [max] ["role, role"]
 //     start collecting boards whose Simplify listings match approved profiles' roles
+//   node server/discovery/admin.js find-boards [max] [crawl-id]
+//     start collecting job boards found in the latest Common Crawl index
 //   node server/discovery/admin.js promote-file <file.csv> [--approve]
 //     rows: platform,boardId,name,domain  (--approve also records permission and enables)
 //   node server/discovery/admin.js approve <platform> <boardId>   (records permission + enables)
@@ -31,6 +33,7 @@ import {
   importSimplifyLists,
   promoteLeadsCsv,
   collectSimplifyBoards,
+  findCommonCrawlBoards,
   profileKeywords,
 } from "./leads.js";
 const [command, ...args] = process.argv.slice(2);
@@ -83,6 +86,16 @@ try {
         await collectSimplifyBoards(store, {
           keywords,
           maxNew: max ? Number(max) : 50,
+        }),
+      ),
+    );
+  } else if (command === "find-boards") {
+    const [max, crawl] = args;
+    console.log(
+      JSON.stringify(
+        await findCommonCrawlBoards(store, {
+          maxNew: max ? Number(max) : 1000,
+          crawl: crawl || "",
         }),
       ),
     );
