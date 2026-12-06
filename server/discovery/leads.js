@@ -271,7 +271,7 @@ async function startBoards(store, boards, maxNew) {
 // Common Crawl's public URL index lists job-board pages it has seen, so boards
 // can be found without anyone's curated list. Its index servers are often busy.
 const CC_INDEX = "https://index.commoncrawl.org";
-async function ccGet(fetcher, url, tries = 4) {
+async function ccGet(fetcher, url, tries = 6) {
   for (let i = 0; i < tries; i++) {
     try {
       const res = await fetcher(url, { signal: AbortSignal.timeout(120_000) });
@@ -280,7 +280,7 @@ async function ccGet(fetcher, url, tries = 4) {
     } catch {
       // network error: retry
     }
-    await new Promise((r) => setTimeout(r, 2000 * (i + 1)));
+    await new Promise((r) => setTimeout(r, 5000 * (i + 1)));
   }
   throw new Error(`Common Crawl index unavailable: ${url}`);
 }
@@ -305,16 +305,22 @@ export async function findCommonCrawlBoards(
     JSON.parse(await ccGet(fetcher, `${CC_INDEX}/collinfo.json`))[0].id;
   const boards = new Map();
   const failed = [];
+  let skippedPages = 0;
   for (const host of hosts) {
     const base = `${CC_INDEX}/${id}-index?url=${host}/*&output=json&fl=url`;
     try {
       const pages =
         JSON.parse((await ccGet(fetcher, `${base}&showNumPages=true`)) || "{}")
           .pages || 0;
-      for (let page = 0; page < pages; page++)
-        for (const line of (await ccGet(fetcher, `${base}&page=${page}`)).split(
-          "\n",
-        )) {
+      for (let page = 0; page < pages; page++) {
+        let text;
+        try {
+          text = await ccGet(fetcher, `${base}&page=${page}`);
+        } catch {
+          skippedPages++; // keep what other pages found
+          continue;
+        }
+        for (const line of text.split("\n")) {
           let url;
           try {
             url = JSON.parse(line).url;
@@ -326,6 +332,7 @@ export async function findCommonCrawlBoards(
             if (!boards.has(key)) boards.set(key, { ...b, name: b.boardId });
           }
         }
+      }
       log(`${host}: ${boards.size} boards so far`);
     } catch {
       failed.push(host);
@@ -333,7 +340,13 @@ export async function findCommonCrawlBoards(
     }
   }
   const started = await startBoards(store, [...boards.values()], maxNew);
-  return { crawl: id, boards: boards.size, ...started, failedHosts: failed };
+  return {
+    crawl: id,
+    boards: boards.size,
+    ...started,
+    failedHosts: failed,
+    skippedPages,
+  };
 }
 
 /**

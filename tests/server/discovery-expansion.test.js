@@ -673,6 +673,7 @@ test("Common Crawl finder starts new boards once, retrying a busy index", async 
     created: 2,
     existing: 0,
     failedHosts: ["jobs.ashbyhq.com"],
+    skippedPages: 0,
   });
   const again = await findCommonCrawlBoards(store, {
     fetcher,
